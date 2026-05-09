@@ -7,10 +7,12 @@
 A per-user macOS background service that acts as an OAuth client to a remote Security Token Service (STS) on behalf of local processes:
 
 1. Manages a Secure Enclave-backed key pair representing the (user, device) identity.
-2. Exposes the public half so the CLI can onboard the (user, device) pair to the STS.
+2. Exposes the public half so the CLI can onboard the (user, device) pair to the STS via RFC 7591 dynamic registration.
 3. On request from a local process, mints a short-lived **credential JWT** signed by the SE key, presents it to the STS as a `client_assertion` (RFC 7523) or `subject_token` (RFC 8693), and returns the **STS-issued access token** to the caller.
 
 Local callers see only the STS-issued token. The credential JWT is internal to the daemon and never crosses the XPC boundary. Callers describe what kind of token they need (resource, scope, audience); they do not specify or observe the credential used to authenticate the request.
+
+The device's public key is held in the STS's internal client registry — it is not published on a JWKS endpoint. Only the STS's own signing key is published. See [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) for the trust model.
 
 ## Service model
 
@@ -36,10 +38,19 @@ Local callers see only the STS-issued token. The credential JWT is internal to t
    - Generate a P-256 key pair with `kSecAttrTokenIDSecureEnclave`.
    - Persist with the well-known tag and an access control of `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (no biometric prompt — the daemon must sign without UI).
    - Store the corresponding public key in the keychain as a separate `kSecClassKey` item with a matching label, so the CLI can read it without holding a reference to the private key.
-5. Register the Mach service and begin listening for XPC requests.
-6. Log readiness via unified logging.
+5. Look up the registered `client_id` in the keychain (written by the CLI after onboarding completes — see [Onboarding state](#onboarding-state)).
+6. Register the Mach service and begin listening for XPC requests.
+7. Log readiness via unified logging.
 
 The daemon does not contact the STS at startup. STS calls happen only in response to local `requestToken` invocations.
+
+## Onboarding state
+
+The daemon's identity at the STS — the `client_id` issued via RFC 7591 dynamic registration — is opaque to the daemon at key-generation time. The CLI handles onboarding, receives the `client_id` from the STS once an admin approves the registration, and writes it into the user's keychain under a well-known label (e.g. `<bundle-id>.client_id`) as a generic password item.
+
+The daemon reads this on startup and on each `requestToken` call. If absent, the daemon returns a structured `TokenError.notOnboarded` to callers — credentials cannot be minted because there is no `iss`/`sub` to populate.
+
+After re-onboarding (e.g., post-revocation), the CLI overwrites the keychain item with the new `client_id`. The daemon picks it up on the next read.
 
 ## Identity key
 
@@ -62,9 +73,9 @@ The CLI obtains the public key by querying the keychain directly — no IPC with
 - Item class: `kSecClassKey`
 - Key class: `kSecAttrKeyClassPublic`
 - Application label: `<bundle-id>.identity`
-- Returned format: SubjectPublicKeyInfo DER, or raw X9.63 (TBD — driven by what the STS expects at registration).
+- Format for STS submission: JWK (RFC 7517), embedded in the `jwks` field of the RFC 7591 registration request. The CLI converts the SE pubkey to a JWK with `"kty": "EC"`, `"crv": "P-256"`, and base64url-encoded `x` and `y` coordinates.
 
-The shared `NativeAttestCore` library exposes a helper for this so both daemon and CLI use the same lookup logic.
+The shared `NativeAttestCore` library exposes helpers for both keychain lookup and JWK conversion so the CLI uses the same logic the daemon uses for its `kid` thumbprint computation.
 
 ## Token requests
 
@@ -91,15 +102,15 @@ These are the claims of the **credential JWT** — the assertion sent to the STS
 
 | Claim | Value | Notes |
 |---|---|---|
-| `iss` | (user, device) identifier | Per RFC 7523 §3 — same as `sub` for client authentication. |
-| `sub` | (user, device) identifier | The principal registered with the STS. |
+| `iss` | `client_id` | The STS-assigned identifier, written to the keychain by the CLI after onboarding. Per RFC 7523 §3, same as `sub` for client authentication. |
+| `sub` | `client_id` | Same as `iss`. |
 | `aud` | STS token endpoint URL | Per RFC 7523 §3 — prevents replay against a different STS or endpoint. |
 | `iat` | now | |
 | `nbf` | now | |
 | `exp` | now + 60s | Short — credential is single-use. |
 | `jti` | random UUIDv4 | STS uses for replay protection. |
 
-The `kid` in the JWT header identifies the public key the STS should use to verify (see [Open questions](#open-questions)).
+The `kid` in the JWT header is the JWK SHA-256 thumbprint (RFC 7638) of the device's public key — a deterministic identifier the STS can use to disambiguate among registrations sharing a `client_id` (e.g., during key rotation). With the current design (one key per registration), `kid` is informational and the STS can equivalently look up by `client_id` alone.
 
 ### OAuth grant types
 
@@ -194,6 +205,7 @@ For diagnostic / introspection use. Returns `{ publicKey: Data, kid: String }`. 
 | Secure Enclave unavailable (Intel Mac w/o T2) | Daemon logs and exits non-zero. `launchd` retry behavior TBD — likely a throttle so we don't loop. |
 | Keychain locked (pre-first-unlock) | Daemon waits / retries on next request; token requests fail with a transient error until unlocked. |
 | Keychain access denied | Log and exit; user intervention required. |
+| `client_id` not in keychain (not yet onboarded, or wiped) | Return `TokenError.notOnboarded`. CLI re-onboarding required. |
 | Signing failure | Return a `TokenError.local(.signing)` to caller. |
 | STS unreachable / network error | Return a `TokenError.network(...)`. Caller decides retry policy. |
 | STS rejects credential (`401 invalid_client`) | Return a `TokenError.sts(.invalidClient, ...)`. Likely indicates revocation or unapproved registration. |
@@ -202,8 +214,8 @@ For diagnostic / introspection use. Returns `{ publicKey: Data, kid: String }`. 
 
 ## Out of scope for this spec
 
-- STS protocol details — registration, approval, JWKS — see CLI spec (TBD).
-- STS-issued token verification by local consumers. The STS's tokens are the consumer-facing artifact; verification (and any caching they wish to do) is the consumer's concern.
+- STS protocol details — registration endpoint behavior, approval workflow, JWKS publication — see the STS spec (TBD) and CLI spec (TBD).
+- STS-issued token verification by local consumers. The STS's tokens are the consumer-facing artifact; verification (against the STS's published JWKS) is the consumer's concern.
 - Credential or token revocation — see [REVOCATION.md](../docs/REVOCATION.md).
 - Multi-device or multi-account synchronization.
 - Migration of an existing key to a new machine (impossible by design — SE key is non-exportable).
@@ -211,12 +223,10 @@ For diagnostic / introspection use. Returns `{ publicKey: Data, kid: String }`. 
 ## Open questions
 
 1. **Bundle identifier** — concrete reverse-DNS prefix to use in plists, Mach service names, and keychain tags.
-2. **(user, device) identifier** — what populates `iss` / `sub` of the credential JWT. Hardware UUID (`IOPlatformUUID`) + username? STS-assigned client ID written back after onboarding? A locally-generated UUID persisted at first run?
-3. **`kid` strategy** — public key thumbprint (SHA-256, base64url) vs. STS-assigned client ID.
-4. **OAuth grant type support** — `client_credentials` only, token-exchange only, or both selectable per deployment?
-5. **STS configuration mechanism** — config file path, format (plist, JSON, TOML), and ownership.
-6. **XPC caller authorization** — code-signing requirement, entitlement check, or open to any local process?
-7. **Credential JWT TTL** — confirm 60s or pick another value (RFC 7523 recommends short).
-8. **`additionalParameters` exposure** — should the XPC interface allow arbitrary STS form params, or only well-known OAuth ones?
-9. **Public key export format** — raw X9.63 vs. SubjectPublicKeyInfo DER vs. PEM (driven by the STS registration protocol).
-10. **STS rejection handling** — should persistent `invalid_client` responses cause the daemon to surface a "needs re-onboarding" state, or stay dumb and let callers / the CLI diagnose?
+2. **OAuth grant type support** — `client_credentials` only, token-exchange only, or both selectable per deployment?
+3. **STS configuration mechanism** — config file path, format (plist, JSON, TOML), and ownership.
+4. **XPC caller authorization** — code-signing requirement, entitlement check, or open to any local process?
+5. **Credential JWT TTL** — confirm 60s or pick another value (RFC 7523 recommends short).
+6. **`additionalParameters` exposure** — should the XPC interface allow arbitrary STS form params, or only well-known OAuth ones?
+7. **STS rejection handling** — should persistent `invalid_client` responses cause the daemon to surface a "needs re-onboarding" state, or stay dumb and let callers / the CLI diagnose?
+8. **`client_id` keychain item ACL** — should the keychain item be readable only by daemon + CLI binaries, or by any process in the user session? Affects whether other processes can spoof `iss`/`sub` of credential JWTs (they cannot sign without the SE key, so this is defense-in-depth, not the primary control).
